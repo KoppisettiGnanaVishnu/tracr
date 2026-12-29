@@ -107,6 +107,41 @@ Respond ONLY with a valid JSON object matching this exact schema. No markdown, n
 // Call Gemini for one finding
 // ─────────────────────────────────────────────
 
+// Primary model — stable and fast (use gemini-3.6-flash per API guidance)
+const PRIMARY_MODEL  = "gemini-3.6-flash";
+const FALLBACK_MODEL = "gemini-3.7-flash";
+
+// ─────────────────────────────────────────────
+// Call Gemini for one finding (with retry)
+// ─────────────────────────────────────────────
+
+async function callWithRetry(client, model, prompt, retries = 2, delayMs = 2000) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const response = await client.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.2,
+          maxOutputTokens: 1024,
+        },
+      });
+      return response;
+    } catch (err) {
+      const is503 = err?.message?.includes("503") || err?.message?.includes("UNAVAILABLE") || err?.message?.includes("high demand");
+      if (is503 && attempt < retries) {
+        console.warn(`  ⏳ ${model} overloaded, retrying in ${delayMs}ms (attempt ${attempt + 1}/${retries})...`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        delayMs *= 1.5; // exponential backoff
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+
 async function explainOne(finding, context) {
   const client = getClient();
   if (!client) return null;
@@ -114,15 +149,14 @@ async function explainOne(finding, context) {
   const prompt = buildPrompt(finding, context);
 
   try {
-    const response = await client.models.generateContent({
-      model: "gemini-3.7-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        temperature: 0.2,       // low temperature for consistent, factual output
-        maxOutputTokens: 1024,
-      },
-    });
+    // Try primary model first; fall back to secondary on persistent failure
+    let response;
+    try {
+      response = await callWithRetry(client, PRIMARY_MODEL, prompt);
+    } catch (primaryErr) {
+      console.warn(`  ⚠️  Primary model failed, trying fallback: ${primaryErr.message}`);
+      response = await callWithRetry(client, FALLBACK_MODEL, prompt, 1, 1000);
+    }
 
     const raw = response.text?.trim();
     if (!raw) return null;
@@ -142,6 +176,7 @@ async function explainOne(finding, context) {
     return null;
   }
 }
+
 
 // ─────────────────────────────────────────────
 // Batch explain all findings in a report

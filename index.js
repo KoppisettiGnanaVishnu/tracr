@@ -7,7 +7,16 @@ import webhookRoutes from "./routes/webhook.js";
 
 const app = express();
 
-app.use(express.json());
+// Capture the raw request body for GitHub webhook signature verification.
+// The webhook must be verified against the exact bytes GitHub sent, not a
+// re-serialized JSON string (whitespace/key order differences would break it).
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 app.use(express.static("public"));
 
 // API Routes

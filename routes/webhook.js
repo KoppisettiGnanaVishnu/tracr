@@ -4,8 +4,53 @@ import crypto from "crypto";
 import { scanPullRequest } from "../github/scanner.js";
 import { createReview } from "../github/reviewer.js";
 import { upsertInstallation, markUninstalled } from "../database/db.js";
+import { backfillRepo } from "../services/backfill.js";
 
 const router = express.Router();
+
+// ==========================================
+// Optional auto-backfill on install
+// ==========================================
+// Disabled by default. When TRACR_AUTO_BACKFILL=true, installs seed Security
+// Memory from recent merged PRs. Both the repo count and PR count are bounded
+// so a large installation cannot trigger an API storm.
+function maybeAutoBackfill(repositories, installationId) {
+  if (process.env.TRACR_AUTO_BACKFILL !== "true") return;
+  if (!installationId || !Array.isArray(repositories) || repositories.length === 0) {
+    return;
+  }
+
+  const maxRepos = Math.min(
+    Number(process.env.TRACR_BACKFILL_MAX_REPOS) || 5,
+    25
+  );
+  const maxPrs = Math.min(
+    Number(process.env.TRACR_BACKFILL_MAX_PRS) || 10,
+    50
+  );
+
+  for (const r of repositories.slice(0, maxRepos)) {
+    const owner =
+      r?.owner?.login ?? (r?.full_name ? r.full_name.split("/")[0] : null);
+    const repo =
+      r?.name ?? (r?.full_name ? r.full_name.split("/")[1] : null);
+
+    if (!owner || !repo) continue;
+
+    backfillRepo({ owner, repo, installationId, maxPrs })
+      .then((summary) =>
+        console.log(
+          `✅ Auto-backfill ${owner}/${repo}: ` +
+            `${summary.scanned} scanned, ${summary.findings} finding(s)`
+        )
+      )
+      .catch((err) =>
+        console.error(
+          `⚠️  Auto-backfill ${owner}/${repo} failed: ${err.message}`
+        )
+      );
+  }
+}
 
 // ==========================================
 // Webhook Signature Verification
@@ -16,12 +61,16 @@ const router = express.Router();
  * This ensures the request genuinely comes from GitHub and not
  * an arbitrary third party posting to our /webhook endpoint.
  *
+ * IMPORTANT: HMAC is computed over the exact raw request bytes GitHub sent.
+ * Re-serializing req.body would change formatting and break valid signatures.
+ *
  * Returns true if valid, false otherwise.
  */
 function verifyWebhookSignature(req) {
   const secret = process.env.GITHUB_WEBHOOK_SECRET;
 
-  // If no secret is configured, skip verification in development
+  // If no secret is configured, skip verification in development.
+  // (Set GITHUB_WEBHOOK_SECRET in production to enforce this.)
   if (!secret) {
     console.warn("⚠️  GITHUB_WEBHOOK_SECRET not set — skipping signature verification");
     return true;
@@ -34,7 +83,11 @@ function verifyWebhookSignature(req) {
     return false;
   }
 
-  const payload = JSON.stringify(req.body);
+  // Prefer the raw bytes captured by express.json({ verify }) in index.js.
+  const payload = Buffer.isBuffer(req.rawBody)
+    ? req.rawBody
+    : Buffer.from(JSON.stringify(req.body ?? {}));
+
   const expected = `sha256=${crypto
     .createHmac("sha256", secret)
     .update(payload)
@@ -42,10 +95,10 @@ function verifyWebhookSignature(req) {
 
   // Use timingSafeEqual to prevent timing attacks
   try {
-    return crypto.timingSafeEqual(
-      Buffer.from(signature),
-      Buffer.from(expected)
-    );
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length) return false;
+    return crypto.timingSafeEqual(sigBuf, expBuf);
   } catch {
     return false;
   }
@@ -94,6 +147,9 @@ router.post("/webhook", async (req, res) => {
       } catch (err) {
         console.error("⚠️  Failed to record installation:", err.message);
       }
+
+      // Seed Security Memory from recent merged PRs (opt-in via env).
+      maybeAutoBackfill(req.body.repositories, installationId);
     } else if (action === "deleted") {
       try {
         markUninstalled.run(installationId);
@@ -103,6 +159,19 @@ router.post("/webhook", async (req, res) => {
       }
     }
 
+    return;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Handle: installation_repositories — backfill newly added repos
+  // ──────────────────────────────────────────────────────────────────────────
+  if (event === "installation_repositories") {
+    if (action === "added") {
+      maybeAutoBackfill(
+        req.body.repositories_added,
+        req.body.installation?.id
+      );
+    }
     return;
   }
 

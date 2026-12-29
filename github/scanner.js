@@ -3,9 +3,19 @@ import "dotenv/config";
 import { getInstallationOctokit } from "./auth.js";
 import { scanPatch, summarizeRisk } from "../services/riskScanner.js";
 import { calculateTrustScore } from "../services/trustScore.js";
-import { insertScan, insertFinding } from "../database/db.js";
+import {
+  insertScan,
+  insertFinding,
+  insertFindingOrigin,
+} from "../database/db.js";
 import { getContext } from "../services/astContext.js";
 import { enrichFindings } from "../services/aiExplainer.js";
+import { getPullRequestOrigin } from "../services/provenance.js";
+import {
+  matchRecurrence,
+  recordRecurrence,
+  getRepoRecurrenceSummary,
+} from "../services/recurrence.js";
 
 // ==========================================
 // Tracr — PR Scanner (Phase 2)
@@ -27,51 +37,79 @@ import { enrichFindings } from "../services/aiExplainer.js";
  * @param {string} repo
  * @param {number} pullNumber
  * @param {string} installationId
+ * @param {object} [options]
+ * @param {boolean} [options.skipAi]    - skip Gemini enrichment (backfill)
+ * @param {boolean} [options.skipAst]   - skip source fetch + AST context (backfill)
+ * @param {boolean} [options.quiet]     - suppress per-file progress logs
+ * @param {string}  [options.source]    - "webhook" | "manual" | "backfill"
  * @returns {Promise<Report>}
  */
-export async function scanPullRequest(owner, repo, pullNumber, installationId) {
+export async function scanPullRequest(
+  owner,
+  repo,
+  pullNumber,
+  installationId,
+  options = {}
+) {
+  const {
+    skipAi = false,
+    skipAst = false,
+    quiet = false,
+    source = "webhook",
+    pr: prOverride = null,
+  } = options;
+
+  const log = quiet ? () => {} : console.log;
+
   const octokit = await getInstallationOctokit(installationId);
 
   // ── 1. Fetch PR head SHA ────────────────────────────────────────────────────
-  const { data: pr } = await octokit.rest.pulls.get({
-    owner,
-    repo,
-    pull_number: pullNumber,
-  });
+  // Backfill already has the PR object from `pulls.list`, so it can pass it in
+  // to avoid a redundant API call per PR.
+  const pr =
+    prOverride ??
+    (
+      await octokit.rest.pulls.get({
+        owner,
+        repo,
+        pull_number: pullNumber,
+      })
+    ).data;
 
   const commitSha = pr.head.sha;
   const baseSha   = pr.base.sha;
 
-  console.log(`\n📋 PR #${pullNumber} — Head: ${commitSha.slice(0, 7)} / Base: ${baseSha.slice(0, 7)}`);
+  log(`\n📋 PR #${pullNumber} — Head: ${commitSha.slice(0, 7)} / Base: ${baseSha.slice(0, 7)}`);
 
   // ── 2. Fetch changed files with patches ─────────────────────────────────────
-  const { data: files } = await octokit.rest.pulls.listFiles({
+  // Paginate so large PRs (>100 files) are not silently truncated.
+  const files = await octokit.paginate(octokit.rest.pulls.listFiles, {
     owner,
     repo,
     pull_number: pullNumber,
     per_page: 100,
   });
 
-  console.log(`📁 Files in PR: ${files.length}`);
+  log(`📁 Files in PR: ${files.length}`);
 
   // ── 3. Scan each file line-by-line ──────────────────────────────────────────
   let allFindings = [];
 
   for (const file of files) {
     if (!file.patch) {
-      console.log(`  ⏭  Skipping ${file.filename} (no patch — binary or empty)`);
+      log(`  ⏭  Skipping ${file.filename} (no patch — binary or empty)`);
       continue;
     }
 
     const fileFindings = scanPatch(file.filename, file.patch);
 
     if (fileFindings.length > 0) {
-      console.log(`  🔍 ${file.filename} → ${fileFindings.length} finding(s)`);
+      log(`  🔍 ${file.filename} → ${fileFindings.length} finding(s)`);
       fileFindings.forEach((f) =>
-        console.log(`     Line ${f.line}: [${f.severity}] ${f.title}`)
+        log(`     Line ${f.line}: [${f.severity}] ${f.title}`)
       );
     } else {
-      console.log(`  ✅ ${file.filename} — clean`);
+      log(`  ✅ ${file.filename} — clean`);
     }
 
     allFindings = allFindings.concat(fileFindings);
@@ -86,8 +124,8 @@ export async function scanPullRequest(owner, repo, pullNumber, installationId) {
 
   const contextMap = new Map(); // Map<findingIndex, context>
 
-  if (allFindings.length > 0) {
-    console.log(`\n🔬 Extracting AST context for ${allFindings.length} finding(s)...`);
+  if (allFindings.length > 0 && !skipAst) {
+    log(`\n🔬 Extracting AST context for ${allFindings.length} finding(s)...`);
 
     // Build a set of files we need to fetch
     const filesWithFindings = new Set(allFindings.map((f) => f.file));
@@ -113,7 +151,7 @@ export async function scanPullRequest(owner, repo, pullNumber, installationId) {
           if (content.encoding === "base64" && content.content) {
             const source = Buffer.from(content.content, "base64").toString("utf8");
             sourceCache.set(file.filename, source);
-            console.log(`  📄 Fetched source for ${file.filename} (${source.split("\n").length} lines)`);
+            log(`  📄 Fetched source for ${file.filename} (${source.split("\n").length} lines)`);
           }
         } catch (err) {
           // Non-fatal — file may be too large or unavailable; AST context simply won't be available
@@ -130,7 +168,7 @@ export async function scanPullRequest(owner, repo, pullNumber, installationId) {
       contextMap.set(i, context);
 
       if (context.enclosingFunction) {
-        console.log(
+        log(
           `  🔬 [${finding.file}:${finding.line}] → inside \`${context.enclosingFunction.name}()\` (${context.fileCategory})`
         );
       }
@@ -141,8 +179,39 @@ export async function scanPullRequest(owner, repo, pullNumber, installationId) {
   // Call Gemini to generate context-aware explanations and fix suggestions.
   // This step is fully async and degrades gracefully if GEMINI_API_KEY is missing.
 
-  console.log(`\n🤖 Starting AI enrichment...`);
-  const enrichedFindings = await enrichFindings(allFindings, contextMap);
+  let enrichedFindings;
+
+  if (skipAi) {
+    log(`\n🤖 AI enrichment skipped (source=${source}).`);
+    enrichedFindings = allFindings.map((f) => ({
+      ...f,
+      aiExplanation: null,
+      aiFix: null,
+    }));
+  } else {
+    log(`\n🤖 Starting AI enrichment...`);
+    enrichedFindings = await enrichFindings(allFindings, contextMap);
+  }
+
+  // ── 5b. Provenance (Security Memory) ───────────────────────────────────────
+  // Resolve the PR/commit/author/AI origin once per scan. All findings in this
+  // scan share the same origin because we only scan newly added lines.
+  let origin = null;
+  try {
+    origin = await getPullRequestOrigin(octokit, {
+      owner,
+      repo,
+      pullNumber,
+      commitSha,
+      pr,
+    });
+    log(
+      `  🧬 Origin: PR #${origin.prNumber} by @${origin.author}` +
+        (origin.aiAssisted ? ` (AI-assisted: ${origin.aiSource})` : "")
+    );
+  } catch (err) {
+    console.warn(`  ⚠️  Provenance lookup failed: ${err.message}`);
+  }
 
   // ── 6. Risk summary & trust score ───────────────────────────────────────────
   const { riskLevel } = summarizeRisk(enrichedFindings);
@@ -153,10 +222,10 @@ export async function scanPullRequest(owner, repo, pullNumber, installationId) {
     severityCounts[f.severity] = (severityCounts[f.severity] ?? 0) + 1;
   }
 
-  console.log(
+  log(
     `\n📊 Risk: ${riskLevel} | Trust Score: ${trustScoreResult.score}/100 (${trustScoreResult.grade})`
   );
-  console.log(
+  log(
     `   Findings: ${enrichedFindings.length} total (HIGH: ${severityCounts.HIGH}, MEDIUM: ${severityCounts.MEDIUM}, LOW: ${severityCounts.LOW})`
   );
 
@@ -178,31 +247,109 @@ export async function scanPullRequest(owner, repo, pullNumber, installationId) {
       info_count:     severityCounts.INFO,
       risk_level:     riskLevel,
       trust_score:    trustScoreResult.score,
+      source,
     });
 
     scanId = scanRow.lastInsertRowid;
-    console.log(`💾 Scan persisted (id=${scanId})`);
+    log(`💾 Scan persisted (id=${scanId})`);
+
+    let persisted = 0;
 
     for (const finding of enrichedFindings) {
-      insertFinding.run({
-        scan_id:        scanId,
-        rule_id:        finding.ruleId,
-        file:           finding.file,
-        line:           finding.line,
-        matched_text:   finding.matchedText,
-        severity:       finding.severity,
-        title:          finding.title,
-        message:        finding.message,
-        confidence:     finding.confidence,
-        cwe:            finding.cwe ?? null,
-        ai_explanation: finding.aiExplanation ?? null,
-        ai_fix:         finding.aiFix ?? null,
-      });
+      try {
+        // Match against history BEFORE recording this occurrence, so a
+        // finding is never compared against itself.
+        const recurrence = matchRecurrence({
+          owner,
+          repo,
+          finding,
+          scanId,
+          prNumber: pullNumber,
+        });
+
+        const inserted = insertFinding.run({
+          scan_id:        scanId,
+          rule_id:        finding.ruleId,
+          file:           finding.file,
+          line:           finding.line,
+          matched_text:   finding.matchedText,
+          severity:       finding.severity,
+          title:          finding.title,
+          message:        finding.message,
+          confidence:     finding.confidence,
+          cwe:            finding.cwe ?? null,
+          pattern_hash:   recurrence.patternHash,
+          ai_explanation: finding.aiExplanation ?? null,
+          ai_why_risky:   finding.aiWhyRisky ?? null,
+          ai_fix:         finding.aiFix ?? null,
+        });
+
+        // Attach for the report and comment formatter.
+        finding.recurrence = recurrence;
+        finding.origin = origin;
+
+        insertFindingOrigin.run({
+          finding_id:  inserted.lastInsertRowid,
+          owner,
+          repo,
+          rule_id:     finding.ruleId,
+          pattern_hash: recurrence.patternHash,
+          file:        finding.file,
+          line:        finding.line,
+          commit_sha:  origin?.commitSha ?? commitSha,
+          pr_number:   origin?.prNumber ?? pullNumber,
+          author:      origin?.author ?? null,
+          authored_at: origin?.authoredAt ?? null,
+          ai_assisted: origin?.aiAssisted ? 1 : 0,
+          ai_source:   origin?.aiSource ?? null,
+          pr_title:    origin?.prTitle ?? null,
+          pr_url:      origin?.prUrl ?? null,
+        });
+
+        recordRecurrence({
+          owner,
+          repo,
+          finding,
+          scanId,
+          prNumber: pullNumber,
+          author: origin?.author ?? null,
+          recurrence,
+        });
+
+        persisted++;
+      } catch (findingErr) {
+        // One bad row must not abort the rest of the scan.
+        console.error(
+          `  ⚠️  Failed to persist finding [${finding.ruleId}] ` +
+            `${finding.file}:${finding.line}: ${findingErr.message}`
+        );
+      }
     }
 
-    console.log(`💾 ${enrichedFindings.length} finding(s) persisted.`);
+    log(`💾 ${persisted}/${enrichedFindings.length} finding(s) persisted.`);
   } catch (dbErr) {
     console.error("⚠️  DB write failed:", dbErr.message);
+  }
+
+  // Ensure every finding carries its origin in the report, even if the DB
+  // write failed (the PR comment should still show provenance).
+  for (const finding of enrichedFindings) {
+    if (!finding.origin) finding.origin = origin;
+  }
+
+  // ── 7b. Repository-level Security Memory summary ────────────────────────────
+  let recurrenceSummary = null;
+  try {
+    recurrenceSummary = getRepoRecurrenceSummary(owner, repo);
+    if (recurrenceSummary.totalPatterns > 0) {
+      log(
+        `🧠 Security Memory: ${recurrenceSummary.recurringPatterns}/${recurrenceSummary.totalPatterns} ` +
+          `patterns recurring (${recurrenceSummary.recurrenceRate}%), ` +
+          `${recurrenceSummary.totalReintroductions} reintroduction(s)`
+      );
+    }
+  } catch (err) {
+    console.warn(`⚠️  Recurrence summary failed: ${err.message}`);
   }
 
   // ── 8. Build and return the full report ─────────────────────────────────────
@@ -215,6 +362,8 @@ export async function scanPullRequest(owner, repo, pullNumber, installationId) {
     findings:         enrichedFindings,
     riskLevel,
     trustScoreResult,
+    recurrenceSummary,
+    origin,
     // Legacy fields
     issues:     enrichedFindings,
     trustScore: trustScoreResult.score,
