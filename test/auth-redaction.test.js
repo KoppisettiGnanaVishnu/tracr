@@ -7,6 +7,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import net from "net";
+import crypto from "crypto";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import assert from "assert/strict";
@@ -194,9 +195,28 @@ await withServer({ TRACR_API_TOKEN: "right" }, async (url) => {
     const res = await fetch(url + "/webhook", { method: "POST" });
     assert.equal((await res.json()).error, "Invalid webhook signature");
   });
+  await test("Webhook accepts only a correctly signed body", async () => {
+    const body = '{"action": "ping"}';
+    const send = (key) =>
+      fetch(url + "/webhook", {
+        method: "POST",
+        body,
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "ping",
+          "x-hub-signature-256":
+            "sha256=" + crypto.createHmac("sha256", key).update(body).digest("hex"),
+        },
+      });
+    assert.equal((await send("s")).status, 200);
+    assert.equal((await send("wrong")).status, 401);
+  });
 });
 
-await withServer({}, async (url) => {
+await withServer({ GITHUB_WEBHOOK_SECRET: "" }, async (url) => {
+  await test("Webhook is rejected when no secret is configured", async () => {
+    assert.equal((await fetch(url + "/webhook", { method: "POST" })).status, 503);
+  });
   await test("API stays closed when no token is configured", async () => {
     assert.equal((await fetch(url + "/api/scans")).status, 503);
   });

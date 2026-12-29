@@ -69,13 +69,6 @@ function maybeAutoBackfill(repositories, installationId) {
 function verifyWebhookSignature(req) {
   const secret = process.env.GITHUB_WEBHOOK_SECRET;
 
-  // If no secret is configured, skip verification in development.
-  // (Set GITHUB_WEBHOOK_SECRET in production to enforce this.)
-  if (!secret) {
-    console.warn("⚠️  GITHUB_WEBHOOK_SECRET not set — skipping signature verification");
-    return true;
-  }
-
   const signature = req.headers["x-hub-signature-256"];
 
   if (!signature) {
@@ -111,6 +104,14 @@ function verifyWebhookSignature(req) {
 
 router.post("/webhook", async (req, res) => {
   // ── 0. Verify webhook signature ─────────────────────────────────────────────
+  // Without a secret nothing can be verified, so refuse rather than trust.
+  if (!process.env.GITHUB_WEBHOOK_SECRET) {
+    console.error("❌ GITHUB_WEBHOOK_SECRET is not set — webhook rejected");
+    return res.status(503).json({
+      error: "Webhook disabled: GITHUB_WEBHOOK_SECRET is not configured on the server",
+    });
+  }
+
   if (!verifyWebhookSignature(req)) {
     console.error("❌ Webhook signature verification FAILED — request rejected");
     return res.status(401).json({ error: "Invalid webhook signature" });
