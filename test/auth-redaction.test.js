@@ -1,7 +1,7 @@
 // Tracr — API authentication + secret redaction tests
 // Run with: node test/auth-redaction.test.js
 //
-// Runs in a temporary directory so the real tracr.db and .env are untouched.
+// Runs in a temporary directory so the real database and .env are untouched.
 
 import fs from "fs";
 import os from "os";
@@ -15,6 +15,8 @@ import assert from "assert/strict";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tracr-test-"));
 process.chdir(tmp);
+process.env.DATABASE_URL = "";
+process.env.TRACR_DATA_DIR = "memory://";
 
 const { redactSecrets, redactFinding } = await import("../services/redact.js");
 const { patternHash } = await import("../services/pattern.js");
@@ -120,7 +122,7 @@ await test("Secret never reaches Gemini, the database or the PR comment", async 
   try {
     const { scanPullRequest } = await import("../github/scanner.js");
     const { formatInlineComment } = await import("../services/commentFormatter.js");
-    const { default: db } = await import("../database/db.js");
+    const db = await import("../database/db.js");
 
     const report = await scanPullRequest("o", "r", 1, 1, {
       octokit,
@@ -133,10 +135,14 @@ await test("Secret never reaches Gemini, the database or the PR comment", async 
     assert(sent[0].includes("dbPass"), "prompt should contain code context");
     assert(!sent[0].includes(secret), "secret sent to Gemini");
     assert(!formatInlineComment(report.findings[0]).includes(secret), "secret in comment");
-    const rows = ["findings", "finding_history"].map((t) => db.prepare(`SELECT * FROM ${t}`).all());
-    assert.equal(rows[0].length, 1);
+    const { patternHash: hash } = report.findings[0].recurrence;
+    const rows = [
+      ...(await db.getFindingsByScanId.all(report.scanId)),
+      await db.getFindingHistory.get("o", "r", "hardcoded-password", hash),
+    ];
+    assert.equal(rows.filter(Boolean).length, 2);
     assert(!JSON.stringify(rows).includes(secret), "secret in database");
-    db.close();
+    await db.closeDatabase();
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -182,6 +188,16 @@ await withServer({ TRACR_API_TOKEN: "right" }, async (url) => {
   });
   await test("Accepts the correct token", async () => {
     assert.equal((await fetch(url + "/api/scans", auth("right"))).status, 200);
+  });
+  await test("Unknown and malformed scan ids return 404", async () => {
+    for (const id of ["1", "abc", "9".repeat(40)]) {
+      assert.equal((await fetch(url + "/api/scans/" + id, auth("right"))).status, 404, id);
+    }
+  });
+  await test("Stats are returned as numbers", async () => {
+    const stats = await (await fetch(url + "/api/stats", auth("right"))).json();
+    assert.equal(stats.total_scans, 0);
+    assert.deepEqual(stats.recent_scans, []);
   });
   await test("Saved code blocks are redacted", async () => {
     const headers = { ...auth("right").headers, "content-type": "application/json" };

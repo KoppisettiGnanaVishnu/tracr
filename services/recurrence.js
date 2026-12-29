@@ -30,15 +30,16 @@ import { patternHash } from "./pattern.js";
  * @param {object} opts.finding  - finding with `ruleId` + `matchedText`
  * @param {number|null} opts.scanId
  * @param {number|null} opts.prNumber
- * @returns {object} recurrence descriptor (always safe to attach)
+ * @returns {Promise<object>} recurrence descriptor (always safe to attach)
  */
-export function matchRecurrence({ owner, repo, finding, scanId, prNumber }) {
+export async function matchRecurrence({ owner, repo, finding, scanId, prNumber }) {
   const { patternHash: hash, normalizedSnippet } = patternHash(
     finding.ruleId,
     finding.matchedText
   );
 
-  const prior = getFindingHistory.get(owner, repo, finding.ruleId, hash) ?? null;
+  const prior =
+    (await getFindingHistory.get(owner, repo, finding.ruleId, hash)) ?? null;
 
   // A finding is a recurrence only if it was seen in a *different* scan and a
   // *different* PR. This avoids flagging synchronize re-scans of the same PR.
@@ -76,7 +77,7 @@ export function matchRecurrence({ owner, repo, finding, scanId, prNumber }) {
  * @param {string|null} opts.author
  * @param {object} opts.recurrence - result of `matchRecurrence`
  */
-export function recordRecurrence({
+export async function recordRecurrence({
   owner,
   repo,
   finding,
@@ -85,7 +86,7 @@ export function recordRecurrence({
   author,
   recurrence,
 }) {
-  upsertFindingHistory.run({
+  await upsertFindingHistory.run({
     owner,
     repo,
     rule_id: finding.ruleId,
@@ -103,10 +104,10 @@ export function recordRecurrence({
  *
  * @param {string} owner
  * @param {string} repo
- * @returns {{ totalPatterns: number, recurringPatterns: number, recurrenceRate: number, totalReintroductions: number }}
+ * @returns {Promise<{ totalPatterns: number, recurringPatterns: number, recurrenceRate: number, totalReintroductions: number }>}
  */
-export function getRepoRecurrenceSummary(owner, repo) {
-  const row = getRecurrenceStats.get(owner, repo) ?? {};
+export async function getRepoRecurrenceSummary(owner, repo) {
+  const row = (await getRecurrenceStats.get(owner, repo)) ?? {};
 
   const totalPatterns = row.total_patterns ?? 0;
   const recurringPatterns = row.recurring_patterns ?? 0;
@@ -128,7 +129,7 @@ export function getRepoRecurrenceSummary(owner, repo) {
  * @param {string} owner
  * @param {string} repo
  * @param {number} [limit]
- * @returns {Array<object>}
+ * @returns {Promise<Array<object>>}
  */
 export function getTopRecurringPatterns(owner, repo, limit = 20) {
   return getRecurringFindings.all(owner, repo, limit);

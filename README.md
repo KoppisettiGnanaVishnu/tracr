@@ -279,7 +279,7 @@ GitHub Pull Request Review
 
 ### Database
 
-* SQLite
+* PostgreSQL (PGlite for local development)
 
 ### Deployment
 
@@ -320,6 +320,12 @@ npm start
 
 Configure the required environment variables before running the application (see `.env.example`).
 
+### Database
+
+Tracr stores its data in PostgreSQL. In production, set `DATABASE_URL`; the server refuses to start without it. Tables are created automatically.
+
+Locally you can leave it empty: Tracr then uses an embedded Postgres (PGlite) that saves to `./tracr-data`. Only one process can use that folder at a time, so stop the server before running `npm run backfill`.
+
 ### API authentication
 
 Every `/api` route requires a token. Set `TRACR_API_TOKEN` (generate one with `openssl rand -hex 32`) and send it with each request:
@@ -332,7 +338,7 @@ If `TRACR_API_TOKEN` is not set, the API returns `503`. The token grants access 
 
 ### Secret redaction
 
-Detected credentials are replaced with `[REDACTED]` before they are stored, posted to GitHub, or sent to the AI provider. To mask rows saved by older versions, run `npm run redact-db` (dry run), then `npm run redact-db -- --apply`.
+Detected credentials are replaced with `[REDACTED]` before they are stored, posted to GitHub, or sent to the AI provider.
 
 ---
 

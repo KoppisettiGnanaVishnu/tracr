@@ -71,7 +71,7 @@ async function main() {
   let installationId = args.installation;
 
   if (!installationId) {
-    const row = getInstallationByOwner.get(owner);
+    const row = await getInstallationByOwner.get(owner);
     installationId = row?.installation_id;
   }
 
