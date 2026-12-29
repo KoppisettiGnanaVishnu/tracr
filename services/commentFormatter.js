@@ -55,6 +55,44 @@ export function formatInlineComment(finding) {
   body += `**What was detected:**\n`;
   body += `\`\`\`\n${finding.matchedText}\n\`\`\`\n\n`;
 
+  // ── Security Memory: has this happened before? ──
+  if (finding.recurrence?.isRecurrence) {
+    const r = finding.recurrence;
+    const seen = r.timesSeenBefore ?? 0;
+    const lastBits = [];
+    if (r.lastPrNumber) lastBits.push(`PR #${r.lastPrNumber}`);
+    if (r.lastAuthor) lastBits.push(`@${r.lastAuthor}`);
+
+    body += `**🕰️ Recurring issue** — this exact pattern has been seen `;
+    body += `**${seen}** time${seen === 1 ? "" : "s"} before`;
+    if (lastBits.length) body += ` (last in ${lastBits.join(" by ")})`;
+    body += `.\n\n`;
+
+    if (r.reintroducedCount > 0) {
+      body += `> ⚠️ This would be **reintroduction #${r.reintroducedCount + 1}**.`;
+      if (r.firstSeenAt) {
+        body += ` First seen ${String(r.firstSeenAt).slice(0, 10)}`;
+      }
+      if (r.firstPrNumber) body += ` in PR #${r.firstPrNumber}`;
+      if (r.firstAuthor) body += ` by @${r.firstAuthor}`;
+      body += `.\n\n`;
+    }
+  }
+
+  // ── Provenance: where did this code come from? ──
+  if (finding.origin) {
+    const o = finding.origin;
+    const bits = [];
+    if (o.prNumber) bits.push(`PR #${o.prNumber}`);
+    if (o.author) bits.push(`@${o.author}`);
+    if (o.commitSha) bits.push(`\`${String(o.commitSha).slice(0, 7)}\``);
+    if (o.aiAssisted) bits.push(`🤖 ${o.aiSource ?? "AI-assisted"}`);
+
+    if (bits.length) {
+      body += `**Origin:** ${bits.join(" · ")}\n\n`;
+    }
+  }
+
   // ── Context-aware AI explanation (Phase 2) ──
   if (finding.aiExplanation) {
     body += `**Why this is risky (AI analysis):**\n`;
@@ -131,6 +169,18 @@ export function formatSummaryComment(report) {
   }
 
   md += `\n`;
+
+  // ── Security Memory summary ──
+  const memory = report.recurrenceSummary;
+  if (memory && memory.totalPatterns > 0) {
+    md += `## 🧠 Security Memory\n\n`;
+    md += `| Metric | Value |\n`;
+    md += `|--------|-------|\n`;
+    md += `| Vulnerability patterns tracked | **${memory.totalPatterns}** |\n`;
+    md += `| Recurring patterns | **${memory.recurringPatterns}** |\n`;
+    md += `| Recurrence rate | **${memory.recurrenceRate}%** |\n`;
+    md += `| Total reintroductions | **${memory.totalReintroductions}** |\n\n`;
+  }
 
   // ── Findings section ──
   if (!hasFindings) {

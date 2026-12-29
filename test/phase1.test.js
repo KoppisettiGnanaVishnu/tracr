@@ -316,7 +316,7 @@ test("Inline comment includes fix hint for known rule", () => {
 test("Inline comment shows AI explanation when present", () => {
   const finding = { ...sampleFinding, aiExplanation: "This is inside login() function." };
   const comment = formatInlineComment(finding);
-  assert(comment.includes("Context-aware analysis"), "should show AI section header");
+  assert(comment.includes("AI analysis"), "should show AI section header");
   assert(comment.includes("login()"), "should include AI explanation");
 });
 

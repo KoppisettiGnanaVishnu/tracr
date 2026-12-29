@@ -318,7 +318,21 @@ npm install
 npm start
 ```
 
-Configure the required environment variables before running the application.
+Configure the required environment variables before running the application (see `.env.example`).
+
+### API authentication
+
+Every `/api` route requires a token. Set `TRACR_API_TOKEN` (generate one with `openssl rand -hex 32`) and send it with each request:
+
+```bash
+curl -H "Authorization: Bearer $TRACR_API_TOKEN" http://localhost:3000/api/scans
+```
+
+If `TRACR_API_TOKEN` is not set, the API returns `503`. The token grants access to all repositories' data, so treat it as an admin credential.
+
+### Secret redaction
+
+Detected credentials are replaced with `[REDACTED]` before they are stored, posted to GitHub, or sent to the AI provider. To mask rows saved by older versions, run `npm run redact-db` (dry run), then `npm run redact-db -- --apply`.
 
 ---
 

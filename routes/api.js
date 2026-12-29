@@ -5,13 +5,18 @@ import db, {
   getScanById,
   getFindingsByScanId,
   getScansByRepo,
-  insertScan,
-  upsertInstallation,
+  getInstallationByOwner,
 } from "../database/db.js";
 
 import { scanForRisk } from "../services/riskScanner.js";
 import { calculateTrustScoreFromBlocks } from "../services/trustScore.js";
 import { scanPullRequest } from "../github/scanner.js";
+import {
+  getRepoRecurrenceSummary,
+  getTopRecurringPatterns,
+} from "../services/recurrence.js";
+import { backfillRepo } from "../services/backfill.js";
+import { redactSecrets } from "../services/redact.js";
 
 const router = express.Router();
 
@@ -46,7 +51,7 @@ router.post("/api/code-block", (req, res) => {
   const result = stmt.run(
     repo_name,
     file_path,
-    code_snippet,
+    redactSecrets(code_snippet, file_path),
     is_ai_generated ? 1 : 0,
     isRisky ? 1 : 0
   );
@@ -177,6 +182,118 @@ router.get("/api/repos/:owner/:repo/trust-score", (req, res) => {
     scans_analyzed: recent.length,
     latest_scan: scans[0],
   });
+});
+
+/* =========================================================
+   Security Memory — recurrence metrics
+========================================================= */
+
+// GET /api/repos/:owner/:repo/security-memory
+router.get("/api/repos/:owner/:repo/security-memory", (req, res) => {
+  const { owner, repo } = req.params;
+
+  const summary = getRepoRecurrenceSummary(owner, repo);
+  const topPatterns = getTopRecurringPatterns(owner, repo, 20).map((p) => ({
+    rule_id: p.rule_id,
+    file: p.sample_file,
+    normalized_snippet: p.normalized_snippet,
+    occurrences: p.occurrences,
+    reintroductions: p.reintroduced_count,
+    first_seen_at: p.first_seen_at,
+    last_seen_at: p.last_seen_at,
+    first_pr_number: p.first_pr_number,
+    last_pr_number: p.last_pr_number,
+  }));
+
+  res.json({
+    owner,
+    repo,
+    ...summary,
+    top_recurring_patterns: topPatterns,
+  });
+});
+
+/* =========================================================
+   Security Memory — backfill (seed history from merged PRs)
+========================================================= */
+
+// In-memory guard against concurrent backfills for the same repo.
+const activeBackfills = new Set();
+
+// POST /api/repos/:owner/:repo/backfill
+// Body: { installation_id?, max_prs?, rescan?, wait? }
+router.post("/api/repos/:owner/:repo/backfill", async (req, res) => {
+  // Optional shared-secret guard. Set TRACR_BACKFILL_TOKEN in the host env to
+  // require the `x-tracr-token` header.
+  const configuredToken = process.env.TRACR_BACKFILL_TOKEN;
+  if (configuredToken && req.headers["x-tracr-token"] !== configuredToken) {
+    return res.status(401).json({ error: "Invalid backfill token" });
+  }
+
+  const { owner, repo } = req.params;
+  const body = req.body ?? {};
+
+  const wait = body.wait !== false;
+  const rescan = body.rescan === true;
+  const maxPrs = Math.min(Math.max(Number(body.max_prs) || 10, 1), 30);
+
+  let installationId = body.installation_id;
+  if (!installationId) {
+    installationId = getInstallationByOwner.get(owner)?.installation_id;
+  }
+  if (!installationId) {
+    return res.status(400).json({
+      error:
+        "installation_id is required (no active installation found for owner)",
+    });
+  }
+
+  const key = `${owner}/${repo}`;
+  if (activeBackfills.has(key)) {
+    return res
+      .status(409)
+      .json({ error: `A backfill is already running for ${key}` });
+  }
+
+  const run = backfillRepo({
+    owner,
+    repo,
+    installationId,
+    maxPrs,
+    rescan,
+  });
+
+  activeBackfills.add(key);
+
+  // Fire-and-forget mode: useful for large backfills that may exceed an HTTP
+  // timeout. Progress is written to the server log.
+  if (!wait) {
+    run
+      .then((summary) =>
+        console.log(`✅ Backfill ${key}:`, summary)
+      )
+      .catch((err) =>
+        console.error(`❌ Backfill ${key}:`, err.message)
+      )
+      .finally(() => activeBackfills.delete(key));
+
+    return res.status(202).json({
+      status: "started",
+      repository: key,
+      max_prs: maxPrs,
+      message:
+        "Backfill running in the background. Check server logs for progress.",
+    });
+  }
+
+  try {
+    const summary = await run;
+    return res.json({ status: "completed", ...summary });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  } finally {
+    activeBackfills.delete(key);
+  }
 });
 
 /* =========================================================
