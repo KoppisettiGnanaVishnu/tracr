@@ -194,6 +194,7 @@
 
   <div class="controls">
     <input id="repoInput" placeholder="repo name, e.g. demo-repo" value="demo-repo" />
+    <input id="tokenInput" type="password" placeholder="API token" autocomplete="off" />
     <button onclick="loadRepo()">Load</button>
   </div>
 
@@ -208,16 +209,32 @@ async function loadRepo() {
   const repo = document.getElementById('repoInput').value.trim();
   if (!repo) return;
 
+  // Kept for this browser tab only.
+  const token = document.getElementById('tokenInput').value.trim();
+  if (!token) return showMessage('Enter your API token to load data.');
+  sessionStorage.setItem('tracrToken', token);
+
+  const options = { headers: { Authorization: 'Bearer ' + token } };
   const [scoreRes, blocksRes] = await Promise.all([
-    fetch('/api/trust-score/' + encodeURIComponent(repo)),
-    fetch('/api/code-blocks')
+    fetch('/api/trust-score/' + encodeURIComponent(repo), options),
+    fetch('/api/code-blocks', options)
   ]);
+  const failed = [scoreRes, blocksRes].find(r => !r.ok);
+  if (failed) {
+    const body = await failed.json().catch(() => ({}));
+    return showMessage(body.error || 'Request failed (' + failed.status + ')');
+  }
   const score = await scoreRes.json();
   const allBlocks = await blocksRes.json();
   const blocks = allBlocks.filter(b => b.repo_name === repo);
 
   renderScore(score);
   renderTable(blocks);
+}
+
+function showMessage(text) {
+  document.getElementById('scoreArea').innerHTML = '<div class="empty">' + escapeHtml(text) + '</div>';
+  document.getElementById('tableArea').innerHTML = '';
 }
 
 function renderScore(score) {
@@ -249,7 +266,7 @@ function renderTable(blocks) {
   }
   const rows = blocks.map(b => `
     <tr>
-      <td>${b.file_path}</td>
+      <td>${escapeHtml(b.file_path)}</td>
       <td><span class="tag ${b.is_ai_generated ? 'ai' : 'human'}">${b.is_ai_generated ? 'AI' : 'HUMAN'}</span></td>
       <td>${b.is_risky ? '<span class="tag risky">RISKY</span>' : '<span class="tag ok">CLEAR</span>'}</td>
       <td><code>${escapeHtml(b.code_snippet).slice(0, 80)}${b.code_snippet.length > 80 ? '…' : ''}</code></td>
@@ -268,6 +285,7 @@ function escapeHtml(str) {
   return div.innerHTML;
 }
 
+document.getElementById('tokenInput').value = sessionStorage.getItem('tracrToken') || '';
 loadRepo();
 
 function scrollToTable() {

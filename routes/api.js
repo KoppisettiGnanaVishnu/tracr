@@ -16,6 +16,7 @@ import {
   getTopRecurringPatterns,
 } from "../services/recurrence.js";
 import { backfillRepo } from "../services/backfill.js";
+import { redactSecrets } from "../services/redact.js";
 
 const router = express.Router();
 
@@ -50,7 +51,7 @@ router.post("/api/code-block", (req, res) => {
   const result = stmt.run(
     repo_name,
     file_path,
-    code_snippet,
+    redactSecrets(code_snippet, file_path),
     is_ai_generated ? 1 : 0,
     isRisky ? 1 : 0
   );

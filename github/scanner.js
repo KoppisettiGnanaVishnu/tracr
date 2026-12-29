@@ -10,6 +10,7 @@ import {
 } from "../database/db.js";
 import { getContext } from "../services/astContext.js";
 import { enrichFindings } from "../services/aiExplainer.js";
+import { redactFinding, redactSecrets } from "../services/redact.js";
 import { getPullRequestOrigin } from "../services/provenance.js";
 import {
   matchRecurrence,
@@ -42,6 +43,7 @@ import {
  * @param {boolean} [options.skipAst]   - skip source fetch + AST context (backfill)
  * @param {boolean} [options.quiet]     - suppress per-file progress logs
  * @param {string}  [options.source]    - "webhook" | "manual" | "backfill"
+ * @param {object}  [options.octokit]   - injectable GitHub client (tests)
  * @returns {Promise<Report>}
  */
 export async function scanPullRequest(
@@ -57,11 +59,13 @@ export async function scanPullRequest(
     quiet = false,
     source = "webhook",
     pr: prOverride = null,
+    octokit: octokitOverride = null,
   } = options;
 
   const log = quiet ? () => {} : console.log;
 
-  const octokit = await getInstallationOctokit(installationId);
+  const octokit =
+    octokitOverride ?? (await getInstallationOctokit(installationId));
 
   // ── 1. Fetch PR head SHA ────────────────────────────────────────────────────
   // Backfill already has the PR object from `pulls.list`, so it can pass it in
@@ -101,7 +105,9 @@ export async function scanPullRequest(
       continue;
     }
 
-    const fileFindings = scanPatch(file.filename, file.patch);
+    // Redact immediately: nothing after this point (AI, database, PR comments,
+    // API) should ever hold the raw secret.
+    const fileFindings = scanPatch(file.filename, file.patch).map(redactFinding);
 
     if (fileFindings.length > 0) {
       log(`  🔍 ${file.filename} → ${fileFindings.length} finding(s)`);
@@ -150,7 +156,10 @@ export async function scanPullRequest(
           // content.content is base64-encoded
           if (content.encoding === "base64" && content.content) {
             const source = Buffer.from(content.content, "base64").toString("utf8");
-            sourceCache.set(file.filename, source);
+            sourceCache.set(
+              file.filename,
+              redactSecrets(source, file.filename)
+            );
             log(`  📄 Fetched source for ${file.filename} (${source.split("\n").length} lines)`);
           }
         } catch (err) {
