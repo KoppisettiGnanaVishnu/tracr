@@ -6,9 +6,8 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "test": "node test/phase1.test.js && node test/security-memory.test.js && node test/backfill.test.js && node test/backfill-run.test.js && node test/auth-redaction.test.js",
-    "backfill": "node scripts/backfill.js",
-    "redact-db": "node scripts/redact-db.js"
+    "test": "node test/phase1.test.js && node test/security-memory.test.js && node test/backfill.test.js && node test/backfill-run.test.js && node test/auth-redaction.test.js && node test/database.test.js",
+    "backfill": "node scripts/backfill.js"
   },
   "keywords": [],
   "author": "",
@@ -19,12 +18,14 @@
     "@babel/traverse": "^8.0.4",
     "@google/genai": "^2.20.0",
     "@octokit/app": "^16.1.2",
-    "better-sqlite3": "^12.11.1",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
-    "octokit": "^5.0.5"
+    "octokit": "^5.0.5",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "@electric-sql/pglite-socket": "^0.3.5",
     "nodemon": "^3.1.14"
   }
 }

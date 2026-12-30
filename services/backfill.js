@@ -51,7 +51,7 @@ export async function backfillRepo({
   // Injectable dependencies (used by tests; production uses the defaults).
   octokit: octokitOverride = null,
   scanFn = scanPullRequest,
-  hasExistingScan = (o, r, n) => Boolean(getScanByPr.get(o, r, n)),
+  hasExistingScan = async (o, r, n) => Boolean(await getScanByPr.get(o, r, n)),
 } = {}) {
   if (!owner || !repo) {
     throw new Error("backfillRepo requires owner and repo");
@@ -92,7 +92,7 @@ export async function backfillRepo({
 
   for (const pr of candidates) {
     try {
-      if (!rescan && hasExistingScan(owner, repo, pr.number)) {
+      if (!rescan && (await hasExistingScan(owner, repo, pr.number))) {
         summary.skipped++;
         onProgress?.({ pullNumber: pr.number, status: "skipped" });
         continue;

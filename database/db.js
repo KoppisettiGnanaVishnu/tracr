@@ -1,173 +1,171 @@
-// Tracr — database setup
-// Creates and migrates SQLite tables for Phase 1:
-//   - code_blocks  (original, kept for compatibility)
-//   - pr_scans     (one row per PR analysis run)
-//   - findings     (one row per vulnerability found)
-//   - installations (GitHub App installation tracking)
+// Tracr — database (Postgres)
+//
+// Production: set DATABASE_URL to a Postgres server.
+// Local development and tests: with no DATABASE_URL, PGlite (Postgres compiled
+// to run inside Node) stores data in ./tracr-data, so both speak the same SQL.
+//
+// PGlite allows one process at a time: stop the local server before running
+// the backfill CLI, or point both at a real Postgres.
 
-import Database from "better-sqlite3";
+import { AsyncLocalStorage } from "async_hooks";
+import fs from "fs";
 
-const db = new Database("tracr.db");
+const TIMESTAMPTZ = 1184;
+const INT8 = 20;
 
-// Enable WAL mode for better concurrent read performance
-db.pragma("journal_mode = WAL");
-db.pragma("foreign_keys = ON");
+// Return timestamps as ISO strings and counts/ids as numbers.
+const parsers = {
+  [TIMESTAMPTZ]: (value) => new Date(value).toISOString(),
+  [INT8]: Number,
+};
 
-// ==========================================
-// Safe additive migrations
-// ==========================================
-// Keeps existing local `tracr.db` files working as the schema evolves.
-// (Postgres will use a real migration runner in Phase 2A.)
-function ensureColumn(table, column, type) {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all();
-  if (!columns.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+async function connect() {
+  const url = process.env.DATABASE_URL;
+
+  if (url) {
+    const { default: pg } = await import("pg");
+    const pool = new pg.Pool({
+      connectionString: url,
+      max: Number(process.env.DATABASE_POOL_MAX) || 10,
+      connectionTimeoutMillis: 10_000,
+      types: {
+        getTypeParser: (oid, format) =>
+          parsers[oid] ?? pg.types.getTypeParser(oid, format),
+      },
+    });
+    // Without a listener, a dropped idle connection would crash the process.
+    pool.on("error", (err) =>
+      console.error("⚠️  Postgres connection lost:", err.message)
+    );
+
+    return {
+      query: (text, params) => pool.query(text, params),
+      exec: (sql) => pool.query(sql),
+      close: () => pool.end(),
+      async transaction(fn) {
+        const client = await pool.connect();
+        let broken;
+        try {
+          await client.query("BEGIN");
+          const result = await fn({
+            query: (text, params) => client.query(text, params),
+            exec: (sql) => client.query(sql),
+          });
+          await client.query("COMMIT");
+          return result;
+        } catch (err) {
+          await client.query("ROLLBACK").catch((e) => (broken = e));
+          throw err;
+        } finally {
+          client.release(broken);
+        }
+      },
+    };
+  }
+
+  // Hosts such as Render wipe local files on every deploy, so falling back to
+  // them there would silently lose all history.
+  if (process.env.NODE_ENV === "production" || process.env.RENDER) {
+    throw new Error("DATABASE_URL is required in production.");
+  }
+
+  const { PGlite } = await import("@electric-sql/pglite");
+  return PGlite.create(process.env.TRACR_DATA_DIR || "./tracr-data", { parsers });
+}
+
+const root = await connect();
+
+// Holds the open transaction, so statements called inside withTransaction()
+// join it without having to pass a client around.
+const current = new AsyncLocalStorage();
+
+/** Run `fn` atomically. Every statement it awaits is part of the transaction. */
+export function withTransaction(fn) {
+  return root.transaction((tx) => current.run(tx, fn));
+}
+
+/** Inside a transaction: undo only `fn` if it fails, and keep the rest. */
+export async function withSavepoint(fn) {
+  const tx = current.getStore();
+  await tx.exec("SAVEPOINT step");
+  try {
+    const result = await fn();
+    await tx.exec("RELEASE SAVEPOINT step");
+    return result;
+  } catch (err) {
+    await tx.exec("ROLLBACK TO SAVEPOINT step");
+    throw err;
   }
 }
 
+export function closeDatabase() {
+  return root.close();
+}
+
+/**
+ * Wrap a SQL string. Accepts `?` (positional) or `@name` (object) parameters.
+ */
+function statement(sql) {
+  const names = [];
+  let position = 0;
+  const text = sql.replace(/@(\w+)|\?/g, (_, name) => {
+    if (!name) return `$${++position}`;
+    if (!names.includes(name)) names.push(name);
+    return `$${names.indexOf(name) + 1}`;
+  });
+
+  const all = async (...args) => {
+    const values = names.length > 0 ? names.map((n) => args[0][n]) : args;
+    const { rows } = await (current.getStore() ?? root).query(
+      text,
+      values.map((v) => v ?? null)
+    );
+    return rows;
+  };
+
+  return { all, get: async (...args) => (await all(...args))[0], run: all };
+}
+
 // ==========================================
-// Table: code_blocks (original — kept for compatibility)
+// Schema
 // ==========================================
-db.exec(`
-  CREATE TABLE IF NOT EXISTS code_blocks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    repo_name TEXT,
-    file_path TEXT,
-    code_snippet TEXT,
-    is_ai_generated INTEGER,
-    is_risky INTEGER DEFAULT 0,
-    reviewed_by_human INTEGER DEFAULT 0,
-    bugs_found INTEGER DEFAULT 0,
-    reverted INTEGER DEFAULT 0,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )
+// schema.sql is safe to re-run. The lock stops two instances that start at the
+// same time (e.g. during a deploy) from creating tables concurrently.
+await withTransaction(async () => {
+  const tx = current.getStore();
+  await tx.query("SELECT pg_advisory_xact_lock(727201)");
+  await tx.exec(
+    fs.readFileSync(new URL("./schema.sql", import.meta.url), "utf8")
+  );
+});
+
+// ==========================================
+// Statements (exported for reuse) — call with `await stmt.get/all/run(...)`
+// ==========================================
+
+export const insertCodeBlock = statement(`
+  INSERT INTO code_blocks
+    (repo_name, file_path, code_snippet, is_ai_generated, is_risky)
+  VALUES
+    (@repo_name, @file_path, @code_snippet, @is_ai_generated, @is_risky)
+  RETURNING id
 `);
 
-// ==========================================
-// Table: pr_scans — one row per PR analysis
-// ==========================================
-db.exec(`
-  CREATE TABLE IF NOT EXISTS pr_scans (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    installation_id INTEGER,
-    owner TEXT NOT NULL,
-    repo TEXT NOT NULL,
-    pull_number INTEGER NOT NULL,
-    commit_sha TEXT,
-    files_scanned INTEGER DEFAULT 0,
-    findings_count INTEGER DEFAULT 0,
-    high_count INTEGER DEFAULT 0,
-    medium_count INTEGER DEFAULT 0,
-    low_count INTEGER DEFAULT 0,
-    info_count INTEGER DEFAULT 0,
-    risk_level TEXT DEFAULT 'LOW',
-    trust_score INTEGER DEFAULT 100,
-    scanned_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )
+export const getCodeBlocks = statement(`SELECT * FROM code_blocks ORDER BY id`);
+
+export const getCodeBlocksByRepo = statement(`
+  SELECT * FROM code_blocks WHERE repo_name = ? ORDER BY id
 `);
 
-// ==========================================
-// Table: findings — one row per vulnerability
-// ==========================================
-db.exec(`
-  CREATE TABLE IF NOT EXISTS findings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    scan_id INTEGER NOT NULL REFERENCES pr_scans(id) ON DELETE CASCADE,
-    rule_id TEXT,
-    file TEXT NOT NULL,
-    line INTEGER,
-    matched_text TEXT,
-    severity TEXT NOT NULL,
-    title TEXT NOT NULL,
-    message TEXT,
-    confidence REAL DEFAULT 1.0,
-    cwe TEXT,
-    ai_explanation TEXT,
-    ai_fix TEXT,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )
+export const getUsageTotals = statement(`
+  SELECT
+    (SELECT COUNT(*) FROM pr_scans) AS total_scans,
+    (SELECT COUNT(*) FROM findings) AS total_findings,
+    (SELECT COUNT(*) FROM findings WHERE severity = 'HIGH') AS total_high_findings,
+    (SELECT COUNT(*) FROM installations WHERE uninstalled_at IS NULL) AS active_installations
 `);
 
-// ==========================================
-// Table: installations — GitHub App tracking
-// ==========================================
-db.exec(`
-  CREATE TABLE IF NOT EXISTS installations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    installation_id INTEGER UNIQUE NOT NULL,
-    owner TEXT,
-    owner_type TEXT,
-    installed_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    uninstalled_at TEXT
-  )
-`);
-
-// ==========================================
-// Table: finding_origins — Security Memory: where a finding came from
-// One row per finding, linked to its PR / commit / author / AI provenance.
-// ==========================================
-db.exec(`
-  CREATE TABLE IF NOT EXISTS finding_origins (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    finding_id INTEGER NOT NULL UNIQUE REFERENCES findings(id) ON DELETE CASCADE,
-    owner TEXT,
-    repo TEXT,
-    rule_id TEXT,
-    pattern_hash TEXT,
-    file TEXT,
-    line INTEGER,
-    commit_sha TEXT,
-    pr_number INTEGER,
-    author TEXT,
-    authored_at TEXT,
-    ai_assisted INTEGER DEFAULT 0,
-    ai_source TEXT,
-    pr_title TEXT,
-    pr_url TEXT,
-    resolved_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )
-`);
-
-// ==========================================
-// Table: finding_history — Security Memory: recurrence tracking
-// Aggregates one row per (repo, rule, normalized pattern). This is what
-// lets Tracr say "this exact issue has come back" across PRs and time.
-// ==========================================
-db.exec(`
-  CREATE TABLE IF NOT EXISTS finding_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner TEXT NOT NULL,
-    repo TEXT NOT NULL,
-    rule_id TEXT NOT NULL,
-    pattern_hash TEXT NOT NULL,
-    normalized_snippet TEXT,
-    sample_file TEXT,
-    occurrences INTEGER NOT NULL DEFAULT 1,
-    reintroduced_count INTEGER NOT NULL DEFAULT 0,
-    first_seen_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    first_pr_number INTEGER,
-    first_author TEXT,
-    first_scan_id INTEGER,
-    last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    last_pr_number INTEGER,
-    last_author TEXT,
-    last_scan_id INTEGER,
-    UNIQUE(owner, repo, rule_id, pattern_hash)
-  )
-`);
-
-// Additive columns on the existing findings table (Security Memory + AI).
-ensureColumn("findings", "pattern_hash", "TEXT");
-ensureColumn("findings", "ai_why_risky", "TEXT");
-
-// Track where a scan came from: "webhook" | "manual" | "backfill".
-ensureColumn("pr_scans", "source", "TEXT DEFAULT 'webhook'");
-
-// ==========================================
-// Prepared statements (exported for reuse)
-// ==========================================
-
-export const insertScan = db.prepare(`
+export const insertScan = statement(`
   INSERT INTO pr_scans
     (installation_id, owner, repo, pull_number, commit_sha,
      files_scanned, findings_count, high_count, medium_count,
@@ -176,9 +174,10 @@ export const insertScan = db.prepare(`
     (@installation_id, @owner, @repo, @pull_number, @commit_sha,
      @files_scanned, @findings_count, @high_count, @medium_count,
      @low_count, @info_count, @risk_level, @trust_score, @source)
+  RETURNING id
 `);
 
-export const insertFinding = db.prepare(`
+export const insertFinding = statement(`
   INSERT INTO findings
     (scan_id, rule_id, file, line, matched_text, severity,
      title, message, confidence, cwe, pattern_hash,
@@ -187,9 +186,10 @@ export const insertFinding = db.prepare(`
     (@scan_id, @rule_id, @file, @line, @matched_text, @severity,
      @title, @message, @confidence, @cwe, @pattern_hash,
      @ai_explanation, @ai_why_risky, @ai_fix)
+  RETURNING id
 `);
 
-export const upsertInstallation = db.prepare(`
+export const upsertInstallation = statement(`
   INSERT INTO installations (installation_id, owner, owner_type)
   VALUES (@installation_id, @owner, @owner_type)
   ON CONFLICT(installation_id) DO UPDATE SET
@@ -198,42 +198,42 @@ export const upsertInstallation = db.prepare(`
     uninstalled_at = NULL
 `);
 
-export const markUninstalled = db.prepare(`
+export const markUninstalled = statement(`
   UPDATE installations
   SET uninstalled_at = CURRENT_TIMESTAMP
   WHERE installation_id = ?
 `);
 
-export const getRecentScans = db.prepare(`
+export const getRecentScans = statement(`
   SELECT * FROM pr_scans
-  ORDER BY scanned_at DESC
+  ORDER BY scanned_at DESC, id DESC
   LIMIT ?
 `);
 
-export const getScanById = db.prepare(`
+export const getScanById = statement(`
   SELECT * FROM pr_scans WHERE id = ?
 `);
 
-export const getFindingsByScanId = db.prepare(`
+export const getFindingsByScanId = statement(`
   SELECT * FROM findings WHERE scan_id = ?
   ORDER BY severity DESC, file, line
 `);
 
-export const getScansByRepo = db.prepare(`
+export const getScansByRepo = statement(`
   SELECT * FROM pr_scans
   WHERE owner = ? AND repo = ?
-  ORDER BY scanned_at DESC
+  ORDER BY scanned_at DESC, id DESC
   LIMIT 50
 `);
 
-export const getScanByPr = db.prepare(`
+export const getScanByPr = statement(`
   SELECT * FROM pr_scans
   WHERE owner = ? AND repo = ? AND pull_number = ?
-  ORDER BY scanned_at DESC
+  ORDER BY scanned_at DESC, id DESC
   LIMIT 1
 `);
 
-export const getInstallationByOwner = db.prepare(`
+export const getInstallationByOwner = statement(`
   SELECT * FROM installations
   WHERE owner = ? AND uninstalled_at IS NULL
   ORDER BY installed_at DESC
@@ -244,7 +244,7 @@ export const getInstallationByOwner = db.prepare(`
 // Security Memory — provenance + recurrence
 // ==========================================
 
-export const insertFindingOrigin = db.prepare(`
+export const insertFindingOrigin = statement(`
   INSERT INTO finding_origins
     (finding_id, owner, repo, rule_id, pattern_hash, file, line,
      commit_sha, pr_number, author, authored_at, ai_assisted, ai_source,
@@ -264,12 +264,12 @@ export const insertFindingOrigin = db.prepare(`
     pr_url      = excluded.pr_url
 `);
 
-export const getFindingHistory = db.prepare(`
+export const getFindingHistory = statement(`
   SELECT * FROM finding_history
   WHERE owner = ? AND repo = ? AND rule_id = ? AND pattern_hash = ?
 `);
 
-export const upsertFindingHistory = db.prepare(`
+export const upsertFindingHistory = statement(`
   INSERT INTO finding_history
     (owner, repo, rule_id, pattern_hash, normalized_snippet, sample_file,
      occurrences, reintroduced_count,
@@ -303,7 +303,7 @@ export const upsertFindingHistory = db.prepare(`
     last_scan_id = excluded.last_scan_id
 `);
 
-export const getRecurrenceStats = db.prepare(`
+export const getRecurrenceStats = statement(`
   SELECT
     COUNT(*) AS total_patterns,
     COALESCE(SUM(CASE WHEN occurrences > 1 THEN 1 ELSE 0 END), 0) AS recurring_patterns,
@@ -312,7 +312,7 @@ export const getRecurrenceStats = db.prepare(`
   WHERE owner = ? AND repo = ?
 `);
 
-export const getRecurringFindings = db.prepare(`
+export const getRecurringFindings = statement(`
   SELECT * FROM finding_history
   WHERE owner = ? AND repo = ?
     AND (occurrences > 1 OR reintroduced_count > 0)
@@ -320,4 +320,8 @@ export const getRecurringFindings = db.prepare(`
   LIMIT ?
 `);
 
-export default db;
+// Serialises scan writes per repository, so two PRs scanned at once cannot
+// both miss each other's history. Released when the transaction ends.
+export const lockRepoHistory = statement(`
+  SELECT pg_advisory_xact_lock(727202, hashtext(lower(@owner || '/' || @repo)))
+`);

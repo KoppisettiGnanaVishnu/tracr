@@ -7,6 +7,9 @@ import {
   insertScan,
   insertFinding,
   insertFindingOrigin,
+  lockRepoHistory,
+  withTransaction,
+  withSavepoint,
 } from "../database/db.js";
 import { getContext } from "../services/astContext.js";
 import { enrichFindings } from "../services/aiExplainer.js";
@@ -241,100 +244,110 @@ export async function scanPullRequest(
   // ── 7. Persist to database ──────────────────────────────────────────────────
   let scanId = null;
 
+  let persisted = 0;
+
   try {
-    const scanRow = insertScan.run({
-      installation_id: installationId ?? null,
-      owner,
-      repo,
-      pull_number:    pullNumber,
-      commit_sha:     commitSha,
-      files_scanned:  files.length,
-      findings_count: enrichedFindings.length,
-      high_count:     severityCounts.HIGH,
-      medium_count:   severityCounts.MEDIUM,
-      low_count:      severityCounts.LOW,
-      info_count:     severityCounts.INFO,
-      risk_level:     riskLevel,
-      trust_score:    trustScoreResult.score,
-      source,
+    // All or nothing, and serialised per repository so that recurrence is
+    // always judged against complete history.
+    scanId = await withTransaction(async () => {
+      await lockRepoHistory.run({ owner, repo });
+
+      const scanRow = await insertScan.get({
+        installation_id: installationId ?? null,
+        owner,
+        repo,
+        pull_number:    pullNumber,
+        commit_sha:     commitSha,
+        files_scanned:  files.length,
+        findings_count: enrichedFindings.length,
+        high_count:     severityCounts.HIGH,
+        medium_count:   severityCounts.MEDIUM,
+        low_count:      severityCounts.LOW,
+        info_count:     severityCounts.INFO,
+        risk_level:     riskLevel,
+        trust_score:    trustScoreResult.score,
+        source,
+      });
+
+      const newScanId = scanRow.id;
+
+      for (const finding of enrichedFindings) {
+        try {
+          await withSavepoint(async () => {
+            // Match against history BEFORE recording this occurrence, so a
+            // finding is never compared against itself.
+            const recurrence = await matchRecurrence({
+              owner,
+              repo,
+              finding,
+              scanId: newScanId,
+              prNumber: pullNumber,
+            });
+
+            const inserted = await insertFinding.get({
+              scan_id:        newScanId,
+              rule_id:        finding.ruleId,
+              file:           finding.file,
+              line:           finding.line,
+              matched_text:   finding.matchedText,
+              severity:       finding.severity,
+              title:          finding.title,
+              message:        finding.message,
+              confidence:     finding.confidence,
+              cwe:            finding.cwe ?? null,
+              pattern_hash:   recurrence.patternHash,
+              ai_explanation: finding.aiExplanation ?? null,
+              ai_why_risky:   finding.aiWhyRisky ?? null,
+              ai_fix:         finding.aiFix ?? null,
+            });
+
+            await insertFindingOrigin.run({
+              finding_id:  inserted.id,
+              owner,
+              repo,
+              rule_id:     finding.ruleId,
+              pattern_hash: recurrence.patternHash,
+              file:        finding.file,
+              line:        finding.line,
+              commit_sha:  origin?.commitSha ?? commitSha,
+              pr_number:   origin?.prNumber ?? pullNumber,
+              author:      origin?.author ?? null,
+              authored_at: origin?.authoredAt ?? null,
+              ai_assisted: origin?.aiAssisted ? 1 : 0,
+              ai_source:   origin?.aiSource ?? null,
+              pr_title:    origin?.prTitle ?? null,
+              pr_url:      origin?.prUrl ?? null,
+            });
+
+            await recordRecurrence({
+              owner,
+              repo,
+              finding,
+              scanId: newScanId,
+              prNumber: pullNumber,
+              author: origin?.author ?? null,
+              recurrence,
+            });
+
+            // Attach for the report and comment formatter.
+            finding.recurrence = recurrence;
+            finding.origin = origin;
+          });
+
+          persisted++;
+        } catch (findingErr) {
+          // One bad row must not abort the rest of the scan.
+          console.error(
+            `  ⚠️  Failed to persist finding [${finding.ruleId}] ` +
+              `${finding.file}:${finding.line}: ${findingErr.message}`
+          );
+        }
+      }
+
+      return newScanId;
     });
 
-    scanId = scanRow.lastInsertRowid;
     log(`💾 Scan persisted (id=${scanId})`);
-
-    let persisted = 0;
-
-    for (const finding of enrichedFindings) {
-      try {
-        // Match against history BEFORE recording this occurrence, so a
-        // finding is never compared against itself.
-        const recurrence = matchRecurrence({
-          owner,
-          repo,
-          finding,
-          scanId,
-          prNumber: pullNumber,
-        });
-
-        const inserted = insertFinding.run({
-          scan_id:        scanId,
-          rule_id:        finding.ruleId,
-          file:           finding.file,
-          line:           finding.line,
-          matched_text:   finding.matchedText,
-          severity:       finding.severity,
-          title:          finding.title,
-          message:        finding.message,
-          confidence:     finding.confidence,
-          cwe:            finding.cwe ?? null,
-          pattern_hash:   recurrence.patternHash,
-          ai_explanation: finding.aiExplanation ?? null,
-          ai_why_risky:   finding.aiWhyRisky ?? null,
-          ai_fix:         finding.aiFix ?? null,
-        });
-
-        // Attach for the report and comment formatter.
-        finding.recurrence = recurrence;
-        finding.origin = origin;
-
-        insertFindingOrigin.run({
-          finding_id:  inserted.lastInsertRowid,
-          owner,
-          repo,
-          rule_id:     finding.ruleId,
-          pattern_hash: recurrence.patternHash,
-          file:        finding.file,
-          line:        finding.line,
-          commit_sha:  origin?.commitSha ?? commitSha,
-          pr_number:   origin?.prNumber ?? pullNumber,
-          author:      origin?.author ?? null,
-          authored_at: origin?.authoredAt ?? null,
-          ai_assisted: origin?.aiAssisted ? 1 : 0,
-          ai_source:   origin?.aiSource ?? null,
-          pr_title:    origin?.prTitle ?? null,
-          pr_url:      origin?.prUrl ?? null,
-        });
-
-        recordRecurrence({
-          owner,
-          repo,
-          finding,
-          scanId,
-          prNumber: pullNumber,
-          author: origin?.author ?? null,
-          recurrence,
-        });
-
-        persisted++;
-      } catch (findingErr) {
-        // One bad row must not abort the rest of the scan.
-        console.error(
-          `  ⚠️  Failed to persist finding [${finding.ruleId}] ` +
-            `${finding.file}:${finding.line}: ${findingErr.message}`
-        );
-      }
-    }
-
     log(`💾 ${persisted}/${enrichedFindings.length} finding(s) persisted.`);
   } catch (dbErr) {
     console.error("⚠️  DB write failed:", dbErr.message);
@@ -349,7 +362,7 @@ export async function scanPullRequest(
   // ── 7b. Repository-level Security Memory summary ────────────────────────────
   let recurrenceSummary = null;
   try {
-    recurrenceSummary = getRepoRecurrenceSummary(owner, repo);
+    recurrenceSummary = await getRepoRecurrenceSummary(owner, repo);
     if (recurrenceSummary.totalPatterns > 0) {
       log(
         `🧠 Security Memory: ${recurrenceSummary.recurringPatterns}/${recurrenceSummary.totalPatterns} ` +

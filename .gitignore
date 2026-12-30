@@ -4,6 +4,7 @@ node_modules/
 tracr.db
 tracr.db-shm
 tracr.db-wal
+tracr-data/
 .DS_Store
 
 private/

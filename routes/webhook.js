@@ -139,7 +139,7 @@ router.post("/webhook", async (req, res) => {
 
     if (action === "created") {
       try {
-        upsertInstallation.run({
+        await upsertInstallation.run({
           installation_id: installationId,
           owner,
           owner_type: ownerType,
@@ -153,7 +153,7 @@ router.post("/webhook", async (req, res) => {
       maybeAutoBackfill(req.body.repositories, installationId);
     } else if (action === "deleted") {
       try {
-        markUninstalled.run(installationId);
+        await markUninstalled.run(installationId);
         console.log(`🗑️  Installation marked as removed: ${owner} (id=${installationId})`);
       } catch (err) {
         console.error("⚠️  Failed to update installation:", err.message);

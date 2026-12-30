@@ -7,6 +7,7 @@
 // Run with: node test/backfill-run.test.js
 // ==========================================
 
+import "./env.js";
 import { backfillRepo } from "../services/backfill.js";
 
 let passed = 0;

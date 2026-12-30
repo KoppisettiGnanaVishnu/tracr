@@ -1,11 +1,15 @@
 import express from "express";
 
-import db, {
+import {
   getRecentScans,
   getScanById,
   getFindingsByScanId,
   getScansByRepo,
   getInstallationByOwner,
+  insertCodeBlock,
+  getCodeBlocks,
+  getCodeBlocksByRepo,
+  getUsageTotals,
 } from "../database/db.js";
 
 import { scanForRisk } from "../services/riskScanner.js";
@@ -19,6 +23,11 @@ import { backfillRepo } from "../services/backfill.js";
 import { redactSecrets } from "../services/redact.js";
 
 const router = express.Router();
+
+// Postgres rejects non-numeric ids with an error; treat them as "not found".
+async function findScan(id) {
+  return /^\d{1,15}$/.test(id) ? getScanById.get(id) : undefined;
+}
 
 // ==========================================
 // Health Check
@@ -37,35 +46,29 @@ router.get("/", (req, res) => {
    Code Block API (original — kept for compatibility)
 ========================================================= */
 
-router.post("/api/code-block", (req, res) => {
+router.post("/api/code-block", async (req, res) => {
   const { repo_name, file_path, code_snippet, is_ai_generated } = req.body;
 
   const { isRisky, issues } = scanForRisk(code_snippet);
 
-  const stmt = db.prepare(`
-    INSERT INTO code_blocks
-    (repo_name, file_path, code_snippet, is_ai_generated, is_risky)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-
-  const result = stmt.run(
+  const result = await insertCodeBlock.get({
     repo_name,
     file_path,
-    redactSecrets(code_snippet, file_path),
-    is_ai_generated ? 1 : 0,
-    isRisky ? 1 : 0
-  );
+    code_snippet: redactSecrets(code_snippet, file_path),
+    is_ai_generated: is_ai_generated ? 1 : 0,
+    is_risky: isRisky ? 1 : 0,
+  });
 
   res.json({
     status: "saved",
-    id: result.lastInsertRowid,
+    id: result.id,
     isRisky,
     issues,
   });
 });
 
-router.get("/api/code-blocks", (req, res) => {
-  const rows = db.prepare("SELECT * FROM code_blocks").all();
+router.get("/api/code-blocks", async (req, res) => {
+  const rows = await getCodeBlocks.all();
   res.json(rows);
 });
 
@@ -104,34 +107,34 @@ router.post("/api/scan-pr", async (req, res) => {
 ========================================================= */
 
 // GET /api/scans?limit=20
-router.get("/api/scans", (req, res) => {
-  const limit = Math.min(parseInt(req.query.limit) || 20, 100);
-  const scans = getRecentScans.all(limit);
+router.get("/api/scans", async (req, res) => {
+  const limit = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 100);
+  const scans = await getRecentScans.all(limit);
   res.json({ scans });
 });
 
 // GET /api/scans/:id
-router.get("/api/scans/:id", (req, res) => {
-  const scan = getScanById.get(req.params.id);
+router.get("/api/scans/:id", async (req, res) => {
+  const scan = await findScan(req.params.id);
 
   if (!scan) {
     return res.status(404).json({ error: "Scan not found" });
   }
 
-  const findings = getFindingsByScanId.all(scan.id);
+  const findings = await getFindingsByScanId.all(scan.id);
 
   res.json({ scan, findings });
 });
 
 // GET /api/scans/:id/findings
-router.get("/api/scans/:id/findings", (req, res) => {
-  const scan = getScanById.get(req.params.id);
+router.get("/api/scans/:id/findings", async (req, res) => {
+  const scan = await findScan(req.params.id);
 
   if (!scan) {
     return res.status(404).json({ error: "Scan not found" });
   }
 
-  const findings = getFindingsByScanId.all(scan.id);
+  const findings = await getFindingsByScanId.all(scan.id);
   res.json({ scanId: scan.id, findings });
 });
 
@@ -140,16 +143,16 @@ router.get("/api/scans/:id/findings", (req, res) => {
 ========================================================= */
 
 // GET /api/repos/:owner/:repo/scans
-router.get("/api/repos/:owner/:repo/scans", (req, res) => {
+router.get("/api/repos/:owner/:repo/scans", async (req, res) => {
   const { owner, repo } = req.params;
-  const scans = getScansByRepo.all(owner, repo);
+  const scans = await getScansByRepo.all(owner, repo);
   res.json({ owner, repo, scans });
 });
 
 // GET /api/repos/:owner/:repo/trust-score
-router.get("/api/repos/:owner/:repo/trust-score", (req, res) => {
+router.get("/api/repos/:owner/:repo/trust-score", async (req, res) => {
   const { owner, repo } = req.params;
-  const scans = getScansByRepo.all(owner, repo);
+  const scans = await getScansByRepo.all(owner, repo);
 
   if (scans.length === 0) {
     return res.json({
@@ -189,11 +192,11 @@ router.get("/api/repos/:owner/:repo/trust-score", (req, res) => {
 ========================================================= */
 
 // GET /api/repos/:owner/:repo/security-memory
-router.get("/api/repos/:owner/:repo/security-memory", (req, res) => {
+router.get("/api/repos/:owner/:repo/security-memory", async (req, res) => {
   const { owner, repo } = req.params;
 
-  const summary = getRepoRecurrenceSummary(owner, repo);
-  const topPatterns = getTopRecurringPatterns(owner, repo, 20).map((p) => ({
+  const summary = await getRepoRecurrenceSummary(owner, repo);
+  const topPatterns = (await getTopRecurringPatterns(owner, repo, 20)).map((p) => ({
     rule_id: p.rule_id,
     file: p.sample_file,
     normalized_snippet: p.normalized_snippet,
@@ -239,7 +242,7 @@ router.post("/api/repos/:owner/:repo/backfill", async (req, res) => {
 
   let installationId = body.installation_id;
   if (!installationId) {
-    installationId = getInstallationByOwner.get(owner)?.installation_id;
+    installationId = (await getInstallationByOwner.get(owner))?.installation_id;
   }
   if (!installationId) {
     return res.status(400).json({
@@ -300,12 +303,10 @@ router.post("/api/repos/:owner/:repo/backfill", async (req, res) => {
    Legacy Trust Score (code_blocks based)
 ========================================================= */
 
-router.get("/api/trust-score/:repo_name", (req, res) => {
+router.get("/api/trust-score/:repo_name", async (req, res) => {
   const { repo_name } = req.params;
 
-  const blocks = db
-    .prepare("SELECT * FROM code_blocks WHERE repo_name = ?")
-    .all(repo_name);
+  const blocks = await getCodeBlocksByRepo.all(repo_name);
 
   const result = calculateTrustScoreFromBlocks(blocks);
 
@@ -320,20 +321,11 @@ router.get("/api/trust-score/:repo_name", (req, res) => {
 ========================================================= */
 
 // GET /api/stats — overall usage metrics
-router.get("/api/stats", (req, res) => {
-  const totalScans = db.prepare("SELECT COUNT(*) as count FROM pr_scans").get();
-  const totalFindings = db.prepare("SELECT COUNT(*) as count FROM findings").get();
-  const totalInstallations = db.prepare("SELECT COUNT(*) as count FROM installations WHERE uninstalled_at IS NULL").get();
-  const highFindings = db.prepare("SELECT COUNT(*) as count FROM findings WHERE severity = 'HIGH'").get();
-  const recentScans = getRecentScans.all(5);
+router.get("/api/stats", async (req, res) => {
+  const totals = await getUsageTotals.get();
+  const recentScans = await getRecentScans.all(5);
 
-  res.json({
-    total_scans: totalScans.count,
-    total_findings: totalFindings.count,
-    total_high_findings: highFindings.count,
-    active_installations: totalInstallations.count,
-    recent_scans: recentScans,
-  });
+  res.json({ ...totals, recent_scans: recentScans });
 });
 
 export default router;
