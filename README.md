@@ -326,6 +326,10 @@ Tracr stores its data in PostgreSQL. In production, set `DATABASE_URL`; the serv
 
 Locally you can leave it empty: Tracr then uses an embedded Postgres (PGlite) that saves to `./tracr-data`. Only one process can use that folder at a time, so stop the server before running `npm run backfill`.
 
+### Review queue
+
+PR reviews are saved to the database before GitHub's webhook is acknowledged, then processed in the background. Failed reviews are retried up to 5 times, and reviews interrupted by a crash or deploy resume afterwards. `GET /api/jobs` shows their status. To run a failed review again, use **Redeliver** in the GitHub App's delivery list.
+
 ### API authentication
 
 Every `/api` route requires a token. Set `TRACR_API_TOKEN` (generate one with `openssl rand -hex 32`) and send it with each request:

@@ -17,13 +17,15 @@ import { formatInlineComment, formatSummaryComment } from "../services/commentFo
  * @param {number}  pullNumber
  * @param {string}  installationId
  * @param {object}  report  — { repository, pullRequest, filesScanned, findings, riskLevel, trustScoreResult, commitSha }
+ * @param {string}  [marker] — hidden text identifying this review (see hasReviewWithMarker)
  */
 export async function createReview(
   owner,
   repo,
   pullNumber,
   installationId,
-  report
+  report,
+  marker = ""
 ) {
   const octokit = await getInstallationOctokit(installationId);
 
@@ -51,7 +53,8 @@ export async function createReview(
   }
 
   // ── 2. Build PR-level summary body ─────────────────────────────────────────
-  const summaryBody = formatSummaryComment(report);
+  const summaryBody =
+    formatSummaryComment(report) + (marker ? `\n\n${marker}` : "");
 
   // ── 3. Post the full review (summary + inline comments in one API call) ────
   // Using pulls.createReview allows us to post inline comments atomically
@@ -93,4 +96,22 @@ export async function createReview(
 
     console.log("✅ Summary-only review posted.");
   }
+}
+
+/** Whether a bot review containing `marker` already exists on the PR. */
+export async function hasReviewWithMarker(
+  owner,
+  repo,
+  pullNumber,
+  installationId,
+  marker
+) {
+  const octokit = await getInstallationOctokit(installationId);
+  const reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
+    owner,
+    repo,
+    pull_number: pullNumber,
+    per_page: 100,
+  });
+  return reviews.some((r) => r.user?.type === "Bot" && r.body?.includes(marker));
 }

@@ -11,7 +11,7 @@
 // If GEMINI_API_KEY is missing, the module degrades gracefully — findings
 // still get posted but without AI explanations.
 
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 // ─────────────────────────────────────────────
 // Client — lazy-initialized so missing key is non-fatal
@@ -111,6 +111,9 @@ Respond ONLY with a valid JSON object matching this exact schema. No markdown, n
 const PRIMARY_MODEL  = "gemini-3.6-flash";
 const FALLBACK_MODEL = "gemini-3.7-flash";
 
+// A review must not wait indefinitely for an optional explanation.
+const REQUEST_TIMEOUT_MS = 30_000;
+
 // ─────────────────────────────────────────────
 // Call Gemini for one finding (with retry)
 // ─────────────────────────────────────────────
@@ -124,7 +127,11 @@ async function callWithRetry(client, model, prompt, retries = 2, delayMs = 2000)
         config: {
           responseMimeType: "application/json",
           temperature: 0.2,
-          maxOutputTokens: 1024,
+          // Thinking tokens count towards this limit. If it is too low the
+          // JSON is cut off and the explanation is lost.
+          maxOutputTokens: 4096,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          abortSignal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         },
       });
       return response;
