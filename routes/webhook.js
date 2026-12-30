@@ -1,10 +1,9 @@
 import express from "express";
 import crypto from "crypto";
 
-import { scanPullRequest } from "../github/scanner.js";
-import { createReview } from "../github/reviewer.js";
 import { upsertInstallation, markUninstalled } from "../database/db.js";
 import { backfillRepo } from "../services/backfill.js";
+import { enqueueReview } from "../services/jobQueue.js";
 
 const router = express.Router();
 
@@ -117,9 +116,6 @@ router.post("/webhook", async (req, res) => {
     return res.status(401).json({ error: "Invalid webhook signature" });
   }
 
-  // Respond immediately so GitHub doesn't retry the delivery
-  res.sendStatus(200);
-
   const event = req.headers["x-github-event"];
   const action = req.body.action;
 
@@ -128,6 +124,37 @@ router.post("/webhook", async (req, res) => {
   console.log("========================================");
   console.log("Event :", event);
   console.log("Action:", action);
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Handle: pull_request events — queue a review
+  // ──────────────────────────────────────────────────────────────────────────
+  // Acknowledged only once the job is saved. If saving fails, GitHub records a
+  // failed delivery that can be redelivered, instead of the PR being lost.
+  if (
+    event === "pull_request" &&
+    ["opened", "synchronize", "reopened"].includes(action)
+  ) {
+    const owner = req.body.repository.owner.login;
+    const repo = req.body.repository.name;
+    const pullNumber = req.body.pull_request.number;
+
+    try {
+      const jobId = await enqueueReview({
+        owner,
+        repo,
+        pullNumber,
+        installationId: req.body.installation?.id,
+      });
+      console.log(`📥 Queued job ${jobId}: ${owner}/${repo}#${pullNumber}`);
+      return res.sendStatus(200);
+    } catch (err) {
+      console.error("❌ Could not queue review:", err.message);
+      return res.status(500).json({ error: "Could not queue review" });
+    }
+  }
+
+  // Everything else is quick or best-effort, so acknowledge first.
+  res.sendStatus(200);
 
   // ──────────────────────────────────────────────────────────────────────────
   // Handle: installation events — track installs/uninstalls
@@ -176,73 +203,7 @@ router.post("/webhook", async (req, res) => {
     return;
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // Handle: pull_request events — the main scan flow
-  // ──────────────────────────────────────────────────────────────────────────
-  if (event !== "pull_request") {
-    console.log(`❌ Ignored (Unhandled event: ${event})`);
-    return;
-  }
-
-  const allowedActions = ["opened", "synchronize", "reopened"];
-
-  if (!allowedActions.includes(action)) {
-    console.log(`❌ Ignored (Unsupported PR action: ${action})`);
-    return;
-  }
-
-  try {
-    const owner = req.body.repository.owner.login;
-    const repo = req.body.repository.name;
-    const pullNumber = req.body.pull_request.number;
-    const installationId = req.body.installation?.id;
-
-    console.log("\n========== Pull Request ==========");
-    console.log("Repository      :", `${owner}/${repo}`);
-    console.log("PR Number       :", pullNumber);
-    console.log("Installation ID :", installationId);
-    console.log("Sender          :", req.body.sender.login);
-    console.log("==================================");
-
-    console.log("\n🔍 Starting PR scan...");
-
-    // ── Scan the PR ─────────────────────────────────────────────────────────
-    const report = await scanPullRequest(
-      owner,
-      repo,
-      pullNumber,
-      installationId
-    );
-
-    console.log("\n========== SCAN COMPLETE ==========");
-    console.log(`Files:     ${report.filesScanned}`);
-    console.log(`Findings:  ${report.findings.length}`);
-    console.log(`Risk:      ${report.riskLevel}`);
-    console.log(`Score:     ${report.trustScoreResult.score}/100 (${report.trustScoreResult.grade})`);
-    console.log("===================================");
-
-    // ── Post review to GitHub ────────────────────────────────────────────────
-    console.log("\n💬 Posting review to GitHub...");
-
-    await createReview(
-      owner,
-      repo,
-      pullNumber,
-      installationId,
-      report
-    );
-
-    console.log("✅ Review posted. Scan complete.");
-
-  } catch (err) {
-    console.error("\n❌ WEBHOOK PROCESSING ERROR");
-    console.error("--------------------------------");
-    console.error("Message:", err.message);
-    if (err.status)          console.error("Status:", err.status);
-    if (err.response?.data)  console.error("GitHub Response:", err.response.data);
-    console.error("Stack:", err.stack);
-    console.error("--------------------------------");
-  }
+  console.log(`❌ Ignored (${event}: ${action})`);
 });
 
 export default router;

@@ -325,3 +325,88 @@ export const getRecurringFindings = statement(`
 export const lockRepoHistory = statement(`
   SELECT pg_advisory_xact_lock(727202, hashtext(lower(@owner || '/' || @repo)))
 `);
+
+// ==========================================
+// Job queue
+// ==========================================
+// `attempts` doubles as a fencing token: a worker that lost its lease can no
+// longer change the job, because the next claim has increased it.
+
+export const enqueueJob = statement(`
+  INSERT INTO jobs (owner, repo, pull_number, installation_id)
+  VALUES (@owner, @repo, @pull_number, @installation_id)
+  ON CONFLICT (owner, repo, pull_number) WHERE status = 'queued'
+  DO UPDATE SET
+    installation_id = excluded.installation_id,
+    attempts = 0,
+    run_after = now()
+  RETURNING id
+`);
+
+// Takes the oldest job that is due, or whose worker died. A PR that is being
+// reviewed right now is skipped so its reviews are posted in order.
+export const claimJob = statement(`
+  UPDATE jobs SET
+    status = 'running',
+    attempts = attempts + 1,
+    locked_until = now() + make_interval(secs => @lease_seconds)
+  WHERE id = (
+    SELECT j.id FROM jobs j
+    WHERE (j.status = 'running' AND j.locked_until <= now())
+       OR (j.status = 'queued' AND j.run_after <= now() AND NOT EXISTS (
+             SELECT 1 FROM jobs r
+             WHERE r.owner = j.owner AND r.repo = j.repo
+               AND r.pull_number = j.pull_number AND r.status = 'running'))
+    ORDER BY j.id
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+  )
+  RETURNING *
+`);
+
+export const extendJobLease = statement(`
+  UPDATE jobs SET locked_until = now() + make_interval(secs => @lease_seconds)
+  WHERE id = @id AND attempts = @attempts AND status = 'running'
+`);
+
+export const finishJob = statement(`
+  UPDATE jobs SET status = @status, last_error = @error, finished_at = now()
+  WHERE id = @id AND attempts = @attempts AND status = 'running'
+`);
+
+// Puts a job back in line, unless a newer push already queued the same PR.
+export const requeueJob = statement(`
+  UPDATE jobs SET
+    status = CASE WHEN EXISTS (
+      SELECT 1 FROM jobs q
+      WHERE q.owner = jobs.owner AND q.repo = jobs.repo
+        AND q.pull_number = jobs.pull_number AND q.status = 'queued'
+    ) THEN 'superseded' ELSE 'queued' END,
+    run_after = now() + make_interval(secs => @delay_seconds),
+    last_error = @error
+  WHERE id = @id AND attempts = @attempts AND status = 'running'
+  RETURNING status
+`);
+
+// Seconds until there is something to claim, or null when nothing is pending.
+export const getNextJobDelay = statement(`
+  SELECT EXTRACT(EPOCH FROM MIN(
+    CASE WHEN status = 'running' THEN locked_until
+    ELSE GREATEST(run_after, (
+      SELECT MAX(r.locked_until) FROM jobs r
+      WHERE r.owner = jobs.owner AND r.repo = jobs.repo
+        AND r.pull_number = jobs.pull_number AND r.status = 'running'))
+    END
+  ) - now())::double precision AS seconds
+  FROM jobs WHERE status IN ('queued', 'running')
+`);
+
+export const getRecentJobs = statement(`
+  SELECT * FROM jobs ORDER BY id DESC LIMIT ?
+`);
+
+export const deleteOldJobs = statement(`
+  DELETE FROM jobs
+  WHERE finished_at < now() - interval '30 days'
+     OR (status = 'superseded' AND created_at < now() - interval '30 days')
+`);

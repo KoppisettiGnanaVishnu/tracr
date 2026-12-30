@@ -10,6 +10,7 @@ import {
   getCodeBlocks,
   getCodeBlocksByRepo,
   getUsageTotals,
+  getRecentJobs,
 } from "../database/db.js";
 
 import { scanForRisk } from "../services/riskScanner.js";
@@ -319,6 +320,12 @@ router.get("/api/trust-score/:repo_name", async (req, res) => {
 /* =========================================================
    Analytics
 ========================================================= */
+
+// GET /api/jobs?limit=20 — review queue, newest first
+router.get("/api/jobs", async (req, res) => {
+  const limit = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 100);
+  res.json({ jobs: await getRecentJobs.all(limit) });
+});
 
 // GET /api/stats — overall usage metrics
 router.get("/api/stats", async (req, res) => {

@@ -109,3 +109,25 @@ CREATE TABLE IF NOT EXISTS finding_history (
   last_scan_id BIGINT,
   UNIQUE (owner, repo, rule_id, pattern_hash)
 );
+
+-- PR reviews waiting to run, running, or finished. Saved before GitHub's
+-- webhook is acknowledged, so a crash or deploy cannot lose a review.
+CREATE TABLE IF NOT EXISTS jobs (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  owner TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  pull_number INTEGER NOT NULL,
+  installation_id BIGINT,
+  status TEXT NOT NULL DEFAULT 'queued', -- queued | running | done | failed | superseded
+  attempts INTEGER NOT NULL DEFAULT 0,
+  run_after TIMESTAMPTZ NOT NULL DEFAULT now(),
+  locked_until TIMESTAMPTZ, -- a running job past this time belonged to a dead worker
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at TIMESTAMPTZ
+);
+-- At most one waiting job per PR: several quick pushes need only one review.
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_queued_per_pr
+  ON jobs (owner, repo, pull_number) WHERE status = 'queued';
+CREATE INDEX IF NOT EXISTS jobs_active_idx
+  ON jobs (status) WHERE status IN ('queued', 'running');
